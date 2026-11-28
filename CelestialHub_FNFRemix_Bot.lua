@@ -414,7 +414,7 @@ local function rebuildRows(now)
 		if cur and math.abs(s.y - cur.y) <= math.max(cur.size, s.size) * 0.4 then
 			cur.items[#cur.items + 1] = s
 		else
-			cur = {y = s.y, items = {s}}
+			cur = {y = s.y, size = s.size, items = {s}}
 			groups[#groups + 1] = cur
 		end
 	end
@@ -997,7 +997,10 @@ local function step()
 		end
 	end
 end
-track(RunService.RenderStepped:Connect(step))
+track(RunService.RenderStepped:Connect(function()
+	local ok, err = pcall(step)
+	if not ok then logEvery("steperr", 2, "ERROR", tostring(err)) end
+end))
 
 function FNF.SetEnabled(v)
 	FNF.Enabled = v
