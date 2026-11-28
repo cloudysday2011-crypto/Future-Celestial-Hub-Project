@@ -552,9 +552,12 @@ local function step()
 			else
 				e.playCols = nil
 			end
+			if e == Field then
+				Field.playCols = e.playCols
+				Field.cols = e.playCols
+			end
 		end
 	end
-	if Field and Field.playCols then Field.cols = Field.playCols end
 
 	-- Resultado de cada pulsacion (inferido: la nota desaparece cerca del receptor = acierto)
 	for i = #Pend, 1, -1 do
