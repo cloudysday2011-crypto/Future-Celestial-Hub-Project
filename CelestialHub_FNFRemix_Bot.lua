@@ -1,6 +1,14 @@
 --[[
-	Celestial Hub | FNF Remix Bot V3
-	Cambios sobre V2 (que ya funcionaba bien):
+	Celestial Hub | FNF Remix Bot V4
+	V4 (cambios sobre V3):
+	- LADO: funciona jugando a izquierda o derecha. Solo se pulsan las notas de TU lado (las del enemigo se ignoran).
+	  Boton "Tu lado": Auto / Izquierda / Derecha. En Auto el bot no pulsa hasta ver que notas se pasan de largo sin
+	  desaparecer en el receptor (son las tuyas) y cuales desaparecen justo en el receptor (son del enemigo).
+	  Si no puede decidir en 10 s usa Derecha. Si te equivoca, elige el lado a mano.
+	- PRECISION: ya no se pierde una nota si otra del mismo carril se pulso hace menos de 30 ms (se reintenta en el
+	  siguiente frame), pulsa con retraso (hasta ~90 ms) en vez de dejar pasar la nota, fija la velocidad de las notas
+	  nuevas en 2 frames usando la velocidad global del campo, y reutiliza antes los objetos que el juego recicla.
+	Cambios de V3 sobre V2 (que ya funcionaba bien):
 	- NOTAS LARGAS: mantiene la tecla apretada mientras la nota larga pasa por el receptor y la suelta
 	  cuando la cola llega (barras alargadas o cadenas de segmentos pegados). Antes solo daba un toque corto.
 	- Adelanto en ms con cualquier decimal (se puede escribir, ej. 47.5, o usar -/+ de 0.5). Por defecto 46.5, maximo 60.
@@ -14,7 +22,7 @@ if _G.CelestialFNF and type(_G.CelestialFNF.Destroy) == "function" then
 	pcall(_G.CelestialFNF.Destroy)
 end
 
-local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 25, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true}
+local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 25, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "auto"}
 _G.CelestialFNF = FNF
 
 local Players = game:GetService("Players")
@@ -66,7 +74,7 @@ local function logEvery(key, secs, kind, msg)
 	end
 end
 
-addLog("INFO", string.format("V3 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
+addLog("INFO", string.format("V4 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
 	tostring(typeof(keypress) == "function"), tostring(UIS.KeyboardEnabled), tostring(UIS.TouchEnabled)))
 
 -- ============================ TECLAS ============================
@@ -226,6 +234,11 @@ local Pend = {}
 local Hold = {}
 local lastMovingAt, lastFieldCalc, lastStepAt = 0, 0, 0
 local lastLanePress = {0, 0, 0, 0}
+local everMoved = setmetatable({}, {__mode = "k"})
+local Calib = {pass = {0, 0}, van = {0, 0}, tr = {}, start = nil}
+local function resetCalib()
+	Calib.pass, Calib.van, Calib.tr, Calib.start = {0, 0}, {0, 0}, {}, nil
+end
 
 local function addCand(o)
 	if o:IsA("ImageLabel") or o:IsA("ImageButton") then
@@ -253,7 +266,12 @@ local function resetTrack(t, cx, cy, now, top, bot)
 end
 
 local function rejectFor(o, now)
-	rejectUntil[o] = now + 0.4 + math.random() * 0.3
+	if everMoved[o] then
+		-- Objeto que ya fue nota: el juego lo recicla, se revisa pronto para no perder la nota siguiente.
+		rejectUntil[o] = now + 0.08 + math.random() * 0.07
+	else
+		rejectUntil[o] = now + 0.4 + math.random() * 0.3
+	end
 	tracks[o] = nil
 end
 
@@ -295,13 +313,13 @@ local function process(o, g, t, now, moving, bars)
 	end
 	local h = t.hist
 	h[#h + 1] = {now, cx, cy, top, bot}
-	if #h > 7 then table.remove(h, 1) end
+	if #h > 10 then table.remove(h, 1) end
 	t.x, t.y, t.t = cx, cy, now
 	t.n += 1
 	if #h >= 3 then
 		local a, b = h[1], h[#h]
 		local span = b[1] - a[1]
-		if span >= 0.05 then
+		if span >= 0.04 then
 			t.vx = (b[2] - a[2]) / span
 			if isBar then
 				-- Una barra puede achicarse al ser golpeada: se usa el borde que mas se mueve.
@@ -313,7 +331,22 @@ local function process(o, g, t, now, moving, bars)
 		end
 	end
 	local avy, avx = math.abs(t.vy), math.abs(t.vx)
-	if #h >= 4 and avy >= 150 and avy <= 8000 and avx <= avy * 0.3 then
+	local measured = #h >= 4 and avy >= 150 and avy <= 8000 and avx <= avy * 0.3
+	local isMoving = measured
+	if not isMoving and not isBar and #h >= 2 and Field and Field.v then
+		-- Via rapida: con 2 frames basta si la nota avanza a la velocidad global del campo.
+		local a, b = h[1], h[#h]
+		local span = b[1] - a[1]
+		local dy = (b[3] - a[3]) * Field.dirv
+		local dx = math.abs(b[2] - a[2])
+		if span >= 0.008 and dy >= Field.v * span * 0.6 and dy <= Field.v * span * 1.6 and dx <= dy * 0.3 then
+			t.vy, t.vx = Field.v * Field.dirv, 0
+			isMoving = true
+		end
+	end
+	t.measured = measured
+	if isMoving then
+		everMoved[o] = true
 		if isBar then
 			bars[#bars + 1] = t
 			if not t.logged then
@@ -367,11 +400,10 @@ local function rebuildRows(now)
 					end
 				end
 				if not entry then
-					entry = {y = grp.y, size = grp.size, score = 0, colScores = {}}
+					entry = {y = grp.y, size = grp.size, score = 0}
 					Rows[#Rows + 1] = entry
 				end
 				entry.y, entry.size, entry.seen, entry.cols = grp.y, grp.size, now, cols
-				entry.colScores = entry.colScores or {}
 			end
 		end
 	end
@@ -384,6 +416,8 @@ local function rebuildRows(now)
 	if Field and now - Field.seen > 3 then
 		Field = nil
 		addLog("FIELD", "Campo perdido (receptores no visibles por 3 s)")
+		FNF.SideMemo = nil
+		resetCalib()
 	end
 	local best
 	for _, e in ipairs(Rows) do
@@ -393,18 +427,19 @@ local function rebuildRows(now)
 		Field = best
 		local nc = #best.cols
 		addLog("FIELD", string.format("Campo: y=%d tamano=%d columnas=%d llegadas=%d%s", math.floor(best.y), math.floor(best.size), nc,
-			best.score, nc > 4 and " (se usan las 4 de la derecha)" or ""))
+			best.score, nc > 4 and " (hay dos lados: se detecta el tuyo)" or ""))
 	end
 end
 
 -- Carril (1..4) de una coordenada x, o nil si no esta alineada con ninguna de las 4 columnas del jugador.
-local function laneFor(cols, nc, x, tol)
+-- base = 0 (jugador a la izquierda) o nc - 4 (jugador a la derecha).
+local function laneFor(cols, base, x, tol)
 	local bi, bd
-	for i = nc - 3, nc do
-		local d = math.abs(x - cols[i].x)
-		if not bd or d < bd then bi, bd = i - (nc - 4), d end
+	for i = 1, 4 do
+		local d = math.abs(x - cols[base + i].x)
+		if not bd or d < bd then bi, bd = i, d end
 	end
-	if bi and bd <= cols[bi + nc - 4].size * tol then return bi end
+	if bi and bd <= cols[base + bi].size * tol then return bi end
 	return nil
 end
 
@@ -453,6 +488,98 @@ local function startHold(bi, o, now, sendLead)
 		return true
 	end
 	return false
+end
+
+-- Grupo (1 = izquierda, 2 = derecha) al que pertenece una coordenada x, o nil si es ambiguo / fuera de columnas.
+local function groupOf(cols, nc, x)
+	local bi, bd
+	for i = 1, nc do
+		local d = math.abs(x - cols[i].x)
+		if not bd or d < bd then bi, bd = i, d end
+	end
+	if not bi or bd > cols[bi].size * 0.45 then return nil end
+	local inL, inR = bi <= 4, bi >= nc - 3
+	if inL and not inR then return 1 end
+	if inR and not inL then return 2 end
+	return nil
+end
+
+-- Una nota que llego al receptor: si siguio de largo (se "paso") es de un jugador que no la pulso;
+-- si desaparecio justo en el receptor es del enemigo (o ya acertada).
+local function finishEntry(e)
+	local s = e.size
+	if e.minDn > s * 0.9 then return end
+	if e.minDn <= -s * 1.0 then
+		Calib.pass[e.g] += 1
+	elseif e.minDn >= -s * 0.5 then
+		Calib.van[e.g] += 1
+	end
+end
+
+-- Devuelve el indice base de las 4 columnas del jugador (0 = izquierda, nc - 4 = derecha),
+-- o nil mientras el modo Auto todavia calibra (en ese tiempo no se pulsa nada).
+local function resolveBase(cols, nc, moving, fy, now)
+	if nc <= 4 then return 0 end
+	if FNF.Side == "left" then return 0 end
+	if FNF.Side == "right" then return nc - 4 end
+	local memo = FNF.SideMemo
+	if memo then return memo == "left" and 0 or nc - 4 end
+
+	if #moving > 0 and not Calib.start then Calib.start = now end
+	local tr = Calib.tr
+	for _, n in ipairs(moving) do
+		local g = groupOf(cols, nc, n.x)
+		if g then
+			local dirv = n.vy > 0 and 1 or -1
+			local dn = (fy - n.y) * dirv
+			local e = tr[n]
+			if e and e.resets ~= n.resets then finishEntry(e) e = nil end
+			if not e then
+				e = {g = g, minDn = dn, size = n.size, resets = n.resets}
+				tr[n] = e
+			end
+			if dn < e.minDn then e.minDn = dn end
+			e.seen = now
+		end
+	end
+	for n, e in pairs(tr) do
+		if now - e.seen > 0.12 then
+			finishEntry(e)
+			tr[n] = nil
+		end
+	end
+
+	local p, v = Calib.pass, Calib.van
+	local decided, guess
+	if p[1] >= 2 and p[1] >= p[2] + 2 then
+		decided = "left"
+	elseif p[2] >= 2 and p[2] >= p[1] + 2 then
+		decided = "right"
+	elseif Calib.start and now - Calib.start > 10 then
+		decided, guess = "right", true
+	end
+	if decided then
+		FNF.SideMemo = decided
+		if guess then
+			addLog("SIDE", string.format("No pude distinguir tu lado (pasadas izq %d / der %d). Uso Derecha; cambia 'Tu lado' si juegas a la izquierda.", p[1], p[2]))
+		else
+			addLog("SIDE", string.format("Tu lado: %s (notas pasadas izq %d / der %d | desaparecen en receptor izq %d / der %d)",
+				decided == "left" and "Izquierda" or "Derecha", p[1], p[2], v[1], v[2]))
+		end
+		return decided == "left" and 0 or nc - 4
+	end
+	logEvery("calib", 6, "SIDE", "Calibrando tu lado: no se pulsa nada hasta ver que notas se pasan sin desaparecer en el receptor")
+	return nil
+end
+
+local function sideText()
+	local f = Field
+	if not f or not f.cols then return "-" end
+	if #f.cols <= 4 then return "un solo campo" end
+	if FNF.Side == "left" then return "Izquierda (manual)" end
+	if FNF.Side == "right" then return "Derecha (manual)" end
+	if FNF.SideMemo then return (FNF.SideMemo == "left" and "Izquierda" or "Derecha") .. " (auto)" end
+	return string.format("calibrando (pasadas izq %d / der %d)", Calib.pass[1], Calib.pass[2])
 end
 
 local function step()
@@ -512,49 +639,15 @@ local function step()
 			for _, e in ipairs(Rows) do
 				local dist = (e.y - n.y) * dirv
 				if dist >= 0 and dist < n.size * 0.9 and e.cols then
-					for ci, c in ipairs(e.cols) do
+					for _, c in ipairs(e.cols) do
 						if math.abs(n.x - c.x) <= c.size * 0.45 then
 							e.score += 1
-							e.colScores = e.colScores or {}
-							e.colScores[ci] = (e.colScores[ci] or 0) + 1
 							n.scored = true
 							break
 						end
 					end
 				end
 				if n.scored then break end
-			end
-		end
-	end
-
-	-- Selecciona las cuatro columnas que realmente reciben notas del jugador.
-	-- No asumir que el campo del jugador siempre esta a la derecha.
-	for _, e in ipairs(Rows) do
-		local all = e.cols
-		if all and #all >= 4 then
-			local scores = e.colScores or {}
-			local bestStart, bestScore, bestActive = 1, -1, -1
-			for first = 1, #all - 3 do
-				local total, active = 0, 0
-				for ci = first, first + 3 do
-					local value = scores[ci] or 0
-					total += value
-					if value > 0 then active += 1 end
-				end
-				if total > bestScore or (total == bestScore and active > bestActive) then
-					bestStart, bestScore, bestActive = first, total, active
-				end
-			end
-			if #all == 4 or bestActive >= 2 then
-				local selected = {}
-				for ci = bestStart, bestStart + 3 do selected[#selected + 1] = all[ci] end
-				e.playCols = selected
-			else
-				e.playCols = nil
-			end
-			if e == Field then
-				Field.playCols = e.playCols
-				Field.cols = e.playCols
 			end
 		end
 	end
@@ -589,16 +682,37 @@ local function step()
 
 	if not Field or not Field.cols then return end
 	local cols, nc = Field.cols, #Field.cols
-	if nc < 4 or nc > 4 then return end
+	if nc < 4 then return end
 	local fy = Field.y
-	local refSize = cols[nc].size
+
+	-- Velocidad global de scroll del campo (media movil de notas ya medidas).
+	local sampled = 0
+	for _, n in ipairs(moving) do
+		if n.measured and sampled < 3 then
+			sampled += 1
+			local av = math.abs(n.vy)
+			if not Field.v or (av > Field.v * 0.5 and av < Field.v * 2) then
+				Field.v = Field.v and (Field.v * 0.9 + av * 0.1) or av
+				Field.dirv = n.vy > 0 and 1 or -1
+				Field.vmiss = 0
+			else
+				Field.vmiss = (Field.vmiss or 0) + 1
+				if Field.vmiss > 20 then Field.v, Field.vmiss = av, 0 end
+			end
+		end
+	end
+
+	-- Carril base del jugador: 0 (izquierda), nc - 4 (derecha) o nil mientras se calibra el lado.
+	local base = resolveBase(cols, nc, moving, fy, now)
+	if not base then return end
+	local refSize = cols[base + 4].size
 	local leadTotal = FNF.LeadMs / 1000 + Keys.Latency + Perf.dt * 0.5
 	local sendLead = leadTotal - FNF.ReleaseMs / 1000
 
 	-- Objetos "largos" de este frame: barras alargadas y cadenas de segmentos pegados (3 o mas).
 	local hb = {}
 	for _, b in ipairs(bars) do
-		local bi = laneFor(cols, nc, b.x, 0.6)
+		local bi = laneFor(cols, base, b.x, 0.6)
 		if bi then
 			local dirv = b.vy > 0 and 1 or -1
 			local lead = dirv > 0 and b.bot or b.top
@@ -609,7 +723,7 @@ local function step()
 	local byLane = {{}, {}, {}, {}}
 	for _, n in ipairs(moving) do
 		n.lane, n.inChain, n.chainObj = nil, false, nil
-		local bi = laneFor(cols, nc, n.x, 0.45)
+		local bi = laneFor(cols, base, n.x, 0.45)
 		if bi then
 			n.lane = bi
 			n.dirv = n.vy > 0 and 1 or -1
@@ -690,14 +804,19 @@ local function step()
 			local bi = n.lane
 			local v = math.abs(n.vy)
 			if n.dn <= v * leadTotal then
-				n.pressed = true
 				local skip = Hold[bi] ~= nil or (n.inChain and n.chainObj.first ~= n)
 				local ho = nil
 				if not skip then
 					ho = holdForHead(n, hb)
 					if not ho and isEndCap(n, hb) then skip = true end
 				end
-				if not skip and n.dn >= -n.size * 0.9 and now - lastLanePress[bi] >= 0.03 then
+				-- Pulsa con retraso (hasta ~90 ms o 0.9 del tamano) antes que dejar pasar la nota.
+				local lateLimit = -math.max(n.size * 0.9, v * 0.09)
+				if skip or n.dn < lateLimit then
+					n.pressed = true
+				elseif now - lastLanePress[bi] >= 0.03 then
+					-- (si el carril se pulso hace <30 ms NO se marca: se reintenta en el siguiente frame)
+					n.pressed = true
 					lastLanePress[bi] = now
 					local ok
 					if ho then ok = startHold(bi, ho, now, sendLead) else ok = Keys.Tap(LANES[bi], 0.05) end
@@ -733,7 +852,7 @@ end
 
 -- ============================ UI ============================
 local win = mk("Frame", {Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(300, 290), BackgroundColor3 = C.Dark, Visible = false}, gui)
+	Size = UDim2.fromOffset(300, 340), BackgroundColor3 = C.Dark, Visible = false}, gui)
 corner(win, 18)
 stroke(win, C.Lilac, 1.5, 0.2)
 mk("UIGradient", {Color = ColorSequence.new(C.Dark, C.Purple), Rotation = 90}, win)
@@ -834,8 +953,25 @@ end)
 numberRow(botPage, 84, "Adelanto (ms)", function() return FNF.LeadMs end, function(v) FNF.LeadMs = v end, 0, 60, 0.5)
 numberRow(botPage, 118, "Soltar + (ms)", function() return FNF.ReleaseMs end, function(v) FNF.ReleaseMs = v end, 0, 100, 5)
 
+-- Selector de lado: Auto / Izquierda / Derecha
+local SIDE_LABEL = {auto = "Auto", left = "Izquierda", right = "Derecha"}
+do
+	local row = mk("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 152), Size = UDim2.new(1, -24, 0, 30)}, botPage)
+	local lbl = text(row, "Tu lado", 13, C.White)
+	lbl.Size = UDim2.new(0, 104, 1, 0)
+	local sideBtn
+	sideBtn = button(row, SIDE_LABEL[FNF.Side], UDim2.fromOffset(130, 28), UDim2.new(1, -130, 0, 1), function()
+		local nxt = FNF.Side == "auto" and "left" or (FNF.Side == "left" and "right" or "auto")
+		FNF.Side = nxt
+		FNF.SideMemo = nil
+		resetCalib()
+		sideBtn.Text = SIDE_LABEL[nxt]
+		addLog("SIDE", "Lado: " .. SIDE_LABEL[nxt])
+	end, 13)
+end
+
 local statsLabel = text(botPage, "", 12, C.Silver, Enum.Font.Code)
-statsLabel.Position, statsLabel.Size, statsLabel.TextWrapped, statsLabel.TextYAlignment = UDim2.fromOffset(14, 154), UDim2.new(1, -28, 0, 92), true, Enum.TextYAlignment.Top
+statsLabel.Position, statsLabel.Size, statsLabel.TextWrapped, statsLabel.TextYAlignment = UDim2.fromOffset(14, 190), UDim2.new(1, -28, 0, 106), true, Enum.TextYAlignment.Top
 
 -- Pagina Log
 local keyStatus = text(logPage, "", 12, C.Gray, Enum.Font.GothamBold)
@@ -941,8 +1077,8 @@ task.spawn(function()
 				local total = FNF.LeadMs + Keys.Latency * 1000 + Perf.dt * 500
 				local active = 0
 				for _ in pairs(Hold) do active += 1 end
-				statsLabel.Text = string.format("Estado: %s | Campo: %s\nPulsadas: %d | Acierto*: %d / Fallo*: %d\nLargas: %d (activas %d) | barras %d cadenas %d\nNotas mov: %d | Estaticos: %d\nTeclas: %d env %d conf %d fallas (%s)\nAdelanto total: %d ms (tecla %d + frame %d)",
-					FNF.Enabled and "ON" or "OFF", Field and "OK" or "calibrando", Stats.Pressed, Stats.Hits, Stats.Misses,
+				statsLabel.Text = string.format("Estado: %s | Campo: %s\nLado: %s\nPulsadas: %d | Acierto*: %d / Fallo*: %d\nLargas: %d (activas %d) | barras %d cadenas %d\nNotas mov: %d | Estaticos: %d\nTeclas: %d env %d conf %d fallas (%s)\nAdelanto total: %d ms (tecla %d + frame %d)",
+					FNF.Enabled and "ON" or "OFF", Field and "OK" or "calibrando", sideText(), Stats.Pressed, Stats.Hits, Stats.Misses,
 					Stats.Holds, active, Stats.Bars, Stats.Chains,
 					Stats.Moving, Stats.Statics, Keys.Sent, Keys.Confirmed, Keys.Failures, Keys.Backend,
 					math.floor(total), math.floor(Keys.Latency * 1000), math.floor(Perf.dt * 500))
@@ -971,4 +1107,4 @@ function FNF.Destroy()
 	if _G.CelestialFNF == FNF then _G.CelestialFNF = nil end
 end
 
-addLog("INFO", "FNF Bot V3 cargado. Toca la burbuja para abrir la ventana.")
+addLog("INFO", "FNF Bot V4 cargado. Toca la burbuja para abrir la ventana.")
