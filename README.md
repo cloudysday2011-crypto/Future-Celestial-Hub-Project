@@ -61,11 +61,22 @@ local function excerpt(lines, center, radius)
 end
 
 local function normalizeUrl(input)
-	local url = tostring(input or ""):match("https?://[^%s\"'%)]+")
+	local text = tostring(input or "")
+	-- Acepta tanto una URL pegada directamente como la URL dentro de
+	-- loadstring(game:HttpGet("..."))(), incluyendo comillas simples.
+	local url = text:match("[Hh][Tt][Tt][Pp][Gg][Ee][Tt]%s*%(%s*\"([^\"]+)\"%s*%)")
+		or text:match("[Hh][Tt][Tt][Pp][Gg][Ee][Tt]%s*%(%s*'([^']+)'%s*%)")
+		or text:match("[Hh][Tt][Tt][Pp][Gg][Ee][Tt][Aa][Ss][Yy][Nn][Cc]%s*%(%s*\"([^\"]+)\"%s*%)")
+		or text:match("[Hh][Tt][Tt][Pp][Gg][Ee][Tt][Aa][Ss][Yy][Nn][Cc]%s*%(%s*'([^']+)'%s*%)")
+	if not url then url = text:match("https?://[^%s\"'%)]+") end
 	if not url then return nil end
 	url = url:gsub("[%.,;]+$", "")
+	url = url:gsub("[%)]+$", "")
 	url = url:gsub("%?raw=true$", "")
 	local user, repo, ref, path = url:match("^https?://github%.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
+	if not user then
+		user, repo, ref, path = url:match("^https?://github%.com/([^/]+)/([^/]+)/raw/([^/]+)/(.+)$")
+	end
 	if user then
 		url = string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", user, repo, ref, path)
 	end
@@ -89,7 +100,7 @@ local function analyze(input)
 
 	local url = normalizeUrl(input)
 	if not url then
-		add("RESULTADO: URL no encontrada en el texto pegado.")
+		add("RESULTADO: URL no encontrada. Se acepta una URL directa o loadstring(game:HttpGet(\"URL\"))().")
 		return table.concat(report, "\n"), "invalid"
 	end
 
@@ -381,7 +392,7 @@ do
 		local raw = tostring(value or "")
 		if raw:match("^%s*$") then return nil, "Pega una URL, un loadstring con URL o código RAW." end
 		if raw:find("loadstring", 1, true) or raw:find("HttpGet", 1, true) then
-			return nil, "No encontré una URL descargable en el loadstring pegado."
+			return nil, "No encontré la URL dentro del loadstring. Formato admitido: loadstring(game:HttpGet(\"https://...\"))()."
 		end
 		return raw, "Código RAW pegado"
 	end
