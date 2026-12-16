@@ -345,3 +345,277 @@ copyButton.MouseButton1Click:Connect(function()
 end)
 
 closeButton.MouseButton1Click:Connect(function() gui:Destroy() end)
+-- ===========================================================================
+-- CELESTIAL AI + CODE OBFUSCATOR
+-- Add-on aislado: no modifica analyze(), normalizeUrl(), ni el arranque del GUI.
+-- Motor experto local (sin APIs). La base de conocimiento es dato, nunca código.
+-- ===========================================================================
+do
+	local AI_VERSION = "1.0.0"
+	local KNOWLEDGE_FILE = "CelestialAI_Knowledge.json"
+	local KNOWLEDGE_MANIFEST = "" -- URL RAW opcional a un JSON de reglas, no ejecutable.
+	local knowledge = {
+		{pattern = "<eof>", title = "Bloque o expresión incompleta", explanation = "El compilador llegó al final del archivo mientras todavía esperaba completar una estructura o expresión.", fix = "Revisa primero el bloque señalado por 'at line'. Comprueba que cada function, if, do, for y while tenga su end correspondiente, y que las cadenas o tablas estén cerradas."},
+		{pattern = "expected 'end'", title = "Falta un end", explanation = "Una estructura de control o función quedó abierta.", fix = "Localiza la línea de apertura indicada por el compilador y añade únicamente el end que falta en el nivel correcto. No agregues ends al final sin comprobar el anidamiento."},
+		{pattern = "expected 'then'", title = "Condición if incompleta", explanation = "Una condición if no contiene el separador then esperado por Luau.", fix = "Comprueba la condición if indicada y coloca then después de la expresión booleana."},
+		{pattern = "expected 'do'", title = "Bucle incompleto", explanation = "Un for o while no contiene el do requerido.", fix = "Añade do después de la cabecera del bucle, sin cambiar el cuerpo ni las variables del bucle."},
+		{pattern = "expected identifier", title = "Falta un identificador", explanation = "El compilador esperaba un nombre de variable, función, propiedad o tipo y encontró otro token.", fix = "Revisa la línea indicada y la anterior. Comprueba comas, puntos, dos puntos, asignaciones y nombres que hayan quedado vacíos."},
+		{pattern = "local", title = "Posible límite de variables locales", explanation = "El mensaje menciona variables locales. Luau limita la cantidad de registros locales activos por función/chunk.", fix = "Confirma el mensaje exacto y el ámbito afectado. Reduce únicamente los locals simultáneamente activos o agrúpalos en una tabla; no renombres ni muevas funciones que no estén relacionadas."},
+		{pattern = "unexpected symbol", title = "Token inesperado", explanation = "Hay un símbolo que no encaja en la gramática en ese punto.", fix = "Inspecciona el token señalado y las líneas inmediatamente anteriores. Busca separadores duplicados, operadores incompletos o un cierre colocado demasiado pronto."},
+		{pattern = "malformed number", title = "Número mal formado", explanation = "Una constante numérica contiene caracteres o separadores no válidos.", fix = "Reescribe únicamente la constante numérica de la línea indicada usando una forma numérica válida de Luau."},
+		{pattern = "unfinished string", title = "Cadena sin cerrar", explanation = "Una cadena entre comillas no tiene su delimitador de cierre o contiene un escape incompleto.", fix = "Comprueba las comillas de apertura/cierre y las barras invertidas de esa cadena. Conserva literalmente su contenido."},
+		{pattern = "cannot use ...", title = "Uso inválido de varargs", explanation = "El operador ... aparece en un contexto que no acepta argumentos variables.", fix = "Comprueba si el código está dentro de una función declarada con ... y limita el cambio a esa función."}
+	}
+	local manifestStatus = "Base integrada v" .. AI_VERSION .. " · sin descarga externa configurada"
+
+	local function sourceFromInput(value)
+		local url = normalizeUrl(value)
+		if url then
+			local okFetch, body = pcall(function() return game:HttpGet(url) end)
+			if not okFetch then return nil, "No se pudo descargar el RAW: " .. tostring(body) end
+			body = tostring(body)
+			if body:sub(1, 3) == "\239\187\191" then body = body:sub(4) end
+			if body:lower():find("<html", 1, true) then return nil, "La URL devolvió HTML, no código Luau." end
+			return body, url
+		end
+		local raw = tostring(value or "")
+		if raw:match("^%s*$") then return nil, "Pega una URL, un loadstring con URL o código RAW." end
+		if raw:find("loadstring", 1, true) or raw:find("HttpGet", 1, true) then
+			return nil, "No encontré una URL descargable en el loadstring pegado."
+		end
+		return raw, "Código RAW pegado"
+	end
+
+	local function lzwEncode(source)
+		local dict = {}
+		for i = 0, 255 do dict[string.char(i)] = i end
+		local nextCode, result, current = 256, {}, ""
+		for i = 1, #source do
+			local ch = source:sub(i, i)
+			local joined = current .. ch
+			if dict[joined] then
+				current = joined
+			else
+				if current ~= "" then result[#result + 1] = dict[current] end
+				if nextCode <= 65535 then dict[joined] = nextCode; nextCode = nextCode + 1 end
+				current = ch
+			end
+		end
+		if current ~= "" then result[#result + 1] = dict[current] end
+		local bytes = {}
+		for _, code in ipairs(result) do
+			bytes[#bytes + 1] = string.char(math.floor(code / 256), code % 256)
+		end
+		return table.concat(bytes)
+	end
+
+	local function base64Encode(data)
+		local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+		local out = {}
+		for i = 1, #data, 3 do
+			local a = data:byte(i) or 0
+			local b = data:byte(i + 1) or 0
+			local c = data:byte(i + 2) or 0
+			local value = a * 65536 + b * 256 + c
+			out[#out + 1] = alphabet:sub(math.floor(value / 262144) % 64 + 1, math.floor(value / 262144) % 64 + 1)
+			out[#out + 1] = alphabet:sub(math.floor(value / 4096) % 64 + 1, math.floor(value / 4096) % 64 + 1)
+			out[#out + 1] = i + 1 <= #data and alphabet:sub(math.floor(value / 64) % 64 + 1, math.floor(value / 64) % 64 + 1) or "="
+			out[#out + 1] = i + 2 <= #data and alphabet:sub(value % 64 + 1, value % 64 + 1) or "="
+		end
+		return table.concat(out)
+	end
+
+	local function makeObfuscatedLoader(source)
+		-- Modo conservador: no reescribe ni renombra el fuente; comprime los bytes originales.
+		local compact = source
+		local compressed = lzwEncode(compact)
+		local payload = base64Encode(compressed)
+		local loader = "local p=\"" .. payload .. "\";local a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';local t={};for i=1,#a do t[a:sub(i,i)]=i-1 end;local b=p:gsub('[^'..a..'=]','');local q={};for i=1,#b,4 do local c1=t[b:sub(i,i)] or 0;local c2=t[b:sub(i+1,i+1)] or 0;local c3=t[b:sub(i+2,i+2)] or 0;local c4=t[b:sub(i+3,i+3)] or 0;local v=c1*262144+c2*4096+c3*64+c4;q[#q+1]=string.char(math.floor(v/65536)%256);if b:sub(i+2,i+2)~='=' then q[#q+1]=string.char(math.floor(v/256)%256) end;if b:sub(i+3,i+3)~='=' then q[#q+1]=string.char(v%256) end end;local z=table.concat(q);local d={};for i=0,255 do d[i]=string.char(i) end;local n=256;local prev=nil;local o={};for i=1,#z,2 do local code=string.byte(z,i)*256+string.byte(z,i+1);local e=d[code];if not e and prev then e=prev..prev:sub(1,1) end;if not e then error('Celestial loader: invalid compressed payload') end;o[#o+1]=e;if prev and n<=65535 then d[n]=prev..e:sub(1,1);n=n+1 end;prev=e end;local s=table.concat(o);local f,err=(loadstring or load)(s,'=CelestialObfuscated');if not f then error(err) end;return f()"
+		return loader, #source, #compressed, #loader
+	end
+
+	local function diagnoseSource(source)
+		local lines, report = {}, {}
+		for line in (source .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
+		local function add(value) report[#report + 1] = value end
+		local compiler = loadstring or load
+		if type(compiler) ~= "function" then
+			add("El ejecutor no ofrece loadstring/load; no es posible validar la sintaxis localmente.")
+			return table.concat(report, "\n")
+		end
+		local okCompile, fn, compileError = pcall(compiler, source, "=CelestialAI")
+		if okCompile and type(fn) == "function" then
+			add("COMPILACIÓN: CORRECTA")
+			add("El código compila. Esto no demuestra que su ejecución o la apertura de CH funcionen.")
+		else
+			local message = tostring(okCompile and compileError or fn)
+			add("COMPILACIÓN: ERROR")
+			add("Mensaje: " .. message)
+			local lineNumber = tonumber(message:match(":(%d+):") or message:match("at line (%d+)"))
+			if lineNumber then
+				add("Línea detectada: " .. lineNumber)
+				local first = math.max(1, lineNumber - 3)
+				local last = math.min(#lines, lineNumber + 3)
+				for index = first, last do add(string.format("%s %d | %s", index == lineNumber and ">>" or "  ", index, trimLine(lines[index], 140))) end
+			end
+			local lower = message:lower()
+			local matched = false
+			for _, rule in ipairs(knowledge) do
+				if lower:find(rule.pattern, 1, true) then
+					add("")
+					add("DIAGNÓSTICO: " .. rule.title)
+					add("Explicación: " .. rule.explanation)
+					add("Reparación sugerida: " .. rule.fix)
+					matched = true
+					break
+				end
+			end
+			if not matched then
+				add("DIAGNÓSTICO: patrón no reconocido por la base local.")
+				add("Revisa el token y el contexto mostrados. El motor no inventará un parche cuando no tenga evidencia suficiente.")
+			end
+		end
+		local count = 0
+		for _, line in ipairs(lines) do
+			local names = line:match("^%s*local%s+([%a_][%w_%s,]*)")
+			if names then count = count + select(2, names:gsub(",", "")) + 1 end
+		end
+		add("")
+		add("Estimación de locals al inicio de línea: " .. count .. " (aproximada; no sustituye al parser de Luau).")
+		add("Alcance: análisis estático. El código nunca se ejecutó.")
+		return table.concat(report, "\n")
+	end
+
+	local function loadKnowledgeFromDisk()
+		local reader = readfile
+		if type(reader) ~= "function" then return false end
+		local okRead, content = pcall(reader, KNOWLEDGE_FILE)
+		if not okRead or type(content) ~= "string" then return false end
+		local okDecode, decoded = pcall(function() return game:GetService("HttpService"):JSONDecode(content) end)
+		if not okDecode or type(decoded) ~= "table" or type(decoded.rules) ~= "table" then return false end
+		for _, rule in ipairs(decoded.rules) do
+			if type(rule) == "table" and type(rule.pattern) == "string" and type(rule.title) == "string" and type(rule.explanation) == "string" and type(rule.fix) == "string" then
+				knowledge[#knowledge + 1] = rule
+			end
+		end
+		manifestStatus = "Base local + reglas guardadas · " .. tostring(decoded.version or "sin versión")
+		return true
+	end
+	loadKnowledgeFromDisk()
+
+	local function downloadKnowledge(url)
+		local normalized = normalizeUrl(url)
+		if not normalized then return false, "Introduce una URL RAW válida para un manifiesto JSON." end
+		local okGet, content = pcall(function() return game:HttpGet(normalized) end)
+		if not okGet then return false, "Falló la descarga: " .. tostring(content) end
+		local okDecode, decoded = pcall(function() return game:GetService("HttpService"):JSONDecode(tostring(content)) end)
+		if not okDecode or type(decoded) ~= "table" or type(decoded.rules) ~= "table" then return false, "El manifiesto no es JSON válido o no contiene rules." end
+		local valid = {}
+		for _, rule in ipairs(decoded.rules) do
+			if type(rule) == "table" and type(rule.pattern) == "string" and type(rule.title) == "string" and type(rule.explanation) == "string" and type(rule.fix) == "string" then
+				valid[#valid + 1] = rule
+			end
+		end
+		if #valid == 0 then return false, "El manifiesto no contiene reglas válidas." end
+		local writer = writefile
+		if type(writer) ~= "function" then return false, "Descarga correcta, pero este ejecutor no ofrece writefile para guardar la base." end
+		local encoded = game:GetService("HttpService"):JSONEncode({version = tostring(decoded.version or "custom"), rules = valid})
+		local okWrite, writeErr = pcall(writer, KNOWLEDGE_FILE, encoded)
+		if not okWrite then return false, "No se pudo guardar la base: " .. tostring(writeErr) end
+		for _, rule in ipairs(valid) do knowledge[#knowledge + 1] = rule end
+		manifestStatus = "Base actualizada · " .. tostring(decoded.version or "custom") .. " · " .. #valid .. " reglas"
+		return true, manifestStatus
+	end
+
+	-- Ventanas independientes: el panel de diagnóstico y sus funciones originales no se tocan.
+	local dock = make("Frame", {Name = "CelestialModulesDock", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 4), Size = UDim2.new(0, 300, 0, 34), BackgroundColor3 = COLOR.panel, BorderSizePixel = 0}, gui)
+	make("UICorner", {CornerRadius = UDim.new(0, 8)}, dock)
+	make("UIStroke", {Color = COLOR.accent, Thickness = 1}, dock)
+	local aiOpen = make("TextButton", {Position = UDim2.new(0, 5, 0, 4), Size = UDim2.new(0.5, -8, 1, -8), BackgroundColor3 = COLOR.accent, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.new(1, 1, 1), Text = "Celestial AI"}, dock)
+	local obOpen = make("TextButton", {Position = UDim2.new(0.5, 3, 0, 4), Size = UDim2.new(0.5, -8, 1, -8), BackgroundColor3 = COLOR.bg, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = COLOR.text, Text = "Code Obfuscator"}, dock)
+	make("UICorner", {CornerRadius = UDim.new(0, 6)}, aiOpen)
+	make("UICorner", {CornerRadius = UDim.new(0, 6)}, obOpen)
+
+	local function createWindow(name, title, size)
+		local frame = make("Frame", {Name = name, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = size, BackgroundColor3 = COLOR.bg, BorderSizePixel = 0, Active = true, Draggable = true, Visible = false}, gui)
+		make("UICorner", {CornerRadius = UDim.new(0, 12)}, frame)
+		make("UIStroke", {Color = COLOR.accent, Thickness = 1.5}, frame)
+		make("TextLabel", {Position = UDim2.new(0, 12, 0, 8), Size = UDim2.new(1, -52, 0, 26), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text, Text = title}, frame)
+		local close = make("TextButton", {Position = UDim2.new(1, -38, 0, 7), Size = UDim2.new(0, 27, 0, 25), BackgroundColor3 = COLOR.panel, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = COLOR.text, Text = "X"}, frame)
+		make("UICorner", {CornerRadius = UDim.new(0, 6)}, close)
+		close.MouseButton1Click:Connect(function() frame.Visible = false end)
+		return frame
+	end
+
+	local aiWindow = createWindow("CelestialAIWindow", "CELESTIAL AI — LOCAL ASSISTANT", UDim2.new(0.92, 0, 0.78, 0))
+	make("UISizeConstraint", {MaxSize = Vector2.new(500, 560), MinSize = Vector2.new(290, 330)}, aiWindow)
+	local aiStatus = make("TextLabel", {Position = UDim2.new(0, 12, 0, 38), Size = UDim2.new(1, -24, 0, 30), BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted, TextWrapped = true, Text = "Motor experto local · sin APIs"}, aiWindow)
+	local manifestInput = make("TextBox", {Position = UDim2.new(0, 12, 0, 70), Size = UDim2.new(1, -24, 0, 34), BackgroundColor3 = COLOR.panel, Font = Enum.Font.Code, TextSize = 10, TextColor3 = COLOR.text, PlaceholderColor3 = COLOR.muted, PlaceholderText = "URL RAW opcional del manifiesto JSON de reglas", Text = KNOWLEDGE_MANIFEST, ClearTextOnFocus = false}, aiWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 6)}, manifestInput)
+	local updateKnowledge = make("TextButton", {Position = UDim2.new(0, 12, 0, 110), Size = UDim2.new(1, -24, 0, 28), BackgroundColor3 = COLOR.panel, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = COLOR.text, Text = "Descargar / actualizar base de conocimiento"}, aiWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 6)}, updateKnowledge)
+	local aiRun = make("TextButton", {Position = UDim2.new(0, 12, 0, 144), Size = UDim2.new(1, -24, 0, 32), BackgroundColor3 = COLOR.accent, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.new(1, 1, 1), Text = "Analizar código pegado arriba"}, aiWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 7)}, aiRun)
+	local aiOutput = make("TextBox", {Position = UDim2.new(0, 12, 0, 184), Size = UDim2.new(1, -24, 1, -196), BackgroundColor3 = COLOR.panel, BorderSizePixel = 0, Font = Enum.Font.Code, TextSize = 11, TextColor3 = COLOR.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, MultiLine = true, ClearTextOnFocus = false, TextEditable = false, Text = "Pega un loadstring, URL RAW o código fuente en el cuadro principal y pulsa Analizar."}, aiWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 7)}, aiOutput)
+	make("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 7)}, aiOutput)
+	updateKnowledge.MouseButton1Click:Connect(function()
+		local okUpdate, message = downloadKnowledge(manifestInput.Text)
+		aiStatus.Text = okUpdate and message or ("Actualización: " .. tostring(message))
+		aiStatus.TextColor3 = okUpdate and COLOR.ok or COLOR.warn
+	end)
+	aiRun.MouseButton1Click:Connect(function()
+		aiRun.Text = "Analizando…"
+		local okRun, result = pcall(function()
+			local source, origin = sourceFromInput(input.Text)
+			if not source then return origin end
+			return "ORIGEN: " .. tostring(origin) .. "\nBASE: " .. manifestStatus .. "\n\n" .. diagnoseSource(source)
+		end)
+		aiOutput.Text = okRun and result or ("El asistente encontró un error interno: " .. tostring(result))
+		aiStatus.Text = manifestStatus
+		aiStatus.TextColor3 = COLOR.muted
+		aiRun.Text = "Analizar código pegado arriba"
+	end)
+
+	local obWindow = createWindow("CelestialObfuscatorWindow", "CELESTIAL — LUAU CODE OBFUSCATOR", UDim2.new(0.92, 0, 0.78, 0))
+	make("UISizeConstraint", {MaxSize = Vector2.new(500, 560), MinSize = Vector2.new(290, 330)}, obWindow)
+	make("TextLabel", {Position = UDim2.new(0, 12, 0, 38), Size = UDim2.new(1, -24, 0, 32), BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted, TextWrapped = true, Text = "Pega loadstring / URL RAW / código Luau en el cuadro principal. Solo se descarga y transforma; nunca se ejecuta durante el proceso."}, obWindow)
+	local obRun = make("TextButton", {Position = UDim2.new(0, 12, 0, 74), Size = UDim2.new(1, -24, 0, 32), BackgroundColor3 = COLOR.accent, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.new(1, 1, 1), Text = "Ofuscar y comprimir"}, obWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 7)}, obRun)
+	local obStatus = make("TextLabel", {Position = UDim2.new(0, 12, 0, 110), Size = UDim2.new(1, -24, 0, 36), BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted, TextWrapped = true, Text = "Esperando código."}, obWindow)
+	local obOutput = make("TextBox", {Position = UDim2.new(0, 12, 0, 148), Size = UDim2.new(1, -24, 1, -194), BackgroundColor3 = COLOR.panel, BorderSizePixel = 0, Font = Enum.Font.Code, TextSize = 10, TextColor3 = COLOR.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, MultiLine = true, ClearTextOnFocus = false, TextEditable = true, Text = "El código ofuscado aparecerá aquí."}, obWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 7)}, obOutput)
+	make("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 7)}, obOutput)
+	local obCopy = make("TextButton", {Position = UDim2.new(0, 12, 1, -38), Size = UDim2.new(1, -24, 0, 30), BackgroundColor3 = COLOR.panel, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = COLOR.text, Text = "Copiar RAW ofuscado"}, obWindow)
+	make("UICorner", {CornerRadius = UDim.new(0, 6)}, obCopy)
+	obRun.MouseButton1Click:Connect(function()
+		obRun.Text = "Procesando…"
+		local okRun, result, originalSize, compactSize, outputSize, origin = pcall(function()
+			local source, origin = sourceFromInput(input.Text)
+			if not source then error(origin) end
+			local output, before, compact, after = makeObfuscatedLoader(source)
+			return output, before, compact, after, origin
+		end)
+		if okRun then
+			obOutput.Text = result
+			local ratio = originalSize > 0 and (1 - (compactSize / originalSize)) * 100 or 0
+			obStatus.Text = string.format("%s · original %d B · comprimido %d B (%.1f%%) · loader %d B. La ofuscación no es cifrado.", tostring(origin), originalSize, compactSize, ratio, outputSize)
+			obStatus.TextColor3 = COLOR.ok
+		else
+			obOutput.Text = "No se pudo transformar el código: " .. tostring(result)
+			obStatus.Text = "Error de procesamiento."
+			obStatus.TextColor3 = COLOR.bad
+		end
+		obRun.Text = "Ofuscar y comprimir"
+	end)
+	obCopy.MouseButton1Click:Connect(function()
+		local clip = setclipboard or toclipboard
+		if obOutput.Text == "" or obOutput.Text == "El código ofuscado aparecerá aquí." then return end
+		if type(clip) == "function" and pcall(clip, obOutput.Text) then obCopy.Text = "Copiado ✓" else obCopy.Text = "Selecciona y copia el RAW" end
+		task.delay(1.8, function() if obCopy and obCopy.Parent then obCopy.Text = "Copiar RAW ofuscado" end end)
+	end)
+
+	aiOpen.MouseButton1Click:Connect(function() aiWindow.Visible = not aiWindow.Visible; obWindow.Visible = false end)
+	obOpen.MouseButton1Click:Connect(function() obWindow.Visible = not obWindow.Visible; aiWindow.Visible = false end)
+end
+
