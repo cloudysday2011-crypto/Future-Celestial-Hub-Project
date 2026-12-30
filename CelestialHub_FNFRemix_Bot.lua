@@ -1,5 +1,10 @@
 --[[
-	Celestial Hub | FNF Remix Bot V6
+	Celestial Hub | FNF Remix Bot V7
+	V7, SIN PROBAR en el juego:
+	- El campo de receptores queda FIJO (en V6 saltaba entre dos filas y reiniciaba la deteccion del lado).
+	- Sin sondeo automatico (pulsaba teclas de mas): "Tu lado" es Derecha o Izquierda.
+	- Notas largas solo por barra; las rafagas de notas seguidas ya no cuentan como larga.
+	- Adelanto estable: latencia = mediana de las ultimas pulsaciones, con tope de 25 ms.
 	V6 (cambios sobre V5), SIN PROBAR en el juego:
 	- El auto-ajuste ya no usa donde desaparece la nota (en el log se quedaba pegado en -15 ms).
 	  Ahora solo cambia el adelanto si lee la calificacion del juego (Sick/Good/Bad/Miss); si no, queda en 46.5.
@@ -38,7 +43,7 @@ if _G.CelestialFNF and type(_G.CelestialFNF.Destroy) == "function" then
 	pcall(_G.CelestialFNF.Destroy)
 end
 
-local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 40, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "auto", AutoTrim = true, TrimMs = 0}
+local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 40, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "right", AutoTrim = true, TrimMs = 0}
 _G.CelestialFNF = FNF
 
 local Players = game:GetService("Players")
@@ -90,12 +95,12 @@ local function logEvery(key, secs, kind, msg)
 	end
 end
 
-addLog("INFO", string.format("V6 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
+addLog("INFO", string.format("V7 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
 	tostring(typeof(keypress) == "function"), tostring(UIS.KeyboardEnabled), tostring(UIS.TouchEnabled)))
 
 -- ============================ TECLAS ============================
 local pendingDown = {}
-local Keys = {Sent = 0, Confirmed = 0, Failures = 0, Streak = 0, Backend = "-", Latency = 0.026, LatencyN = 0}
+local Keys = {Sent = 0, Confirmed = 0, Failures = 0, Streak = 0, Backend = "-", Latency = 0.008, Samples = {}, LatencyN = 0}
 
 local function rawKey(down, kc, vk)
 	if VIM then
@@ -177,7 +182,12 @@ track(UIS.InputBegan:Connect(function(input)
 		pendingDown[kc] = nil
 		-- Latencia real entre enviar la tecla y que el juego la recibe (mismo evento que ve el juego).
 		local lat = math.clamp(os.clock() - sentAt, 0, 0.25)
-		Keys.Latency = Keys.LatencyN == 0 and lat or (Keys.Latency * 0.8 + lat * 0.2)
+		local S = Keys.Samples
+		S[#S + 1] = lat
+		if #S > 31 then table.remove(S, 1) end
+		local sorted = table.clone(S)
+		table.sort(sorted)
+		Keys.Latency = math.min(sorted[math.ceil(#sorted / 2)], 0.025)
 		Keys.LatencyN += 1
 		Keys.Confirmed += 1
 		if Keys.Streak > 0 then addLog("KEYOK", "Teclas confirmadas de nuevo") end
@@ -251,7 +261,7 @@ end
 pcall(function()
 	if typeof(readfile) ~= "function" then return end
 	local side, trim = string.match(readfile(SAVE_FILE), "^(%a+);(-?[%d%.]+)")
-	if side == "left" or side == "right" or side == "auto" then FNF.Side = side end
+	if side == "left" or side == "right" then FNF.Side = side end
 	FNF.TrimMs = math.clamp(tonumber(trim) or 0, -MAX_TRIM, MAX_TRIM)
 end)
 
@@ -465,13 +475,20 @@ local function rebuildRows(now)
 	end
 	Stats.Statics = #statics
 	table.sort(statics, function(a, b) return a.y < b.y end)
-	local groups, cur = {}, nil
+	-- Se agrupa por altura Y tamano: dos capas de receptores en la misma altura ya no se pisan.
+	local groups = {}
 	for _, s in ipairs(statics) do
-		if cur and math.abs(s.y - cur.y) <= cur.size * 0.4 then
-			if math.abs(s.size - cur.size) <= cur.size * 0.2 then cur.items[#cur.items + 1] = s end
+		local found
+		for _, g in ipairs(groups) do
+			if math.abs(s.y - g.y) <= g.size * 0.4 and math.abs(s.size - g.size) <= g.size * 0.2 then
+				found = g
+				break
+			end
+		end
+		if found then
+			found.items[#found.items + 1] = s
 		else
-			cur = {y = s.y, size = s.size, items = {s}}
-			groups[#groups + 1] = cur
+			groups[#groups + 1] = {y = s.y, size = s.size, items = {s}}
 		end
 	end
 	for _, grp in ipairs(groups) do
@@ -499,30 +516,53 @@ local function rebuildRows(now)
 		end
 	end
 	for i = #Rows, 1, -1 do
-		if now - (Rows[i].seen or 0) > 20 then
-			if Field == Rows[i] then Field = nil end
-			table.remove(Rows, i)
+		if now - (Rows[i].seen or 0) > 20 then table.remove(Rows, i) end
+	end
+
+	local function better(a, b)
+		local a8, b8 = #a.cols == 8, #b.cols == 8
+		if a8 ~= b8 then return a8 end
+		local abig, bbig = a.size >= 50, b.size >= 50
+		if abig ~= bbig then return abig end
+		if a.score ~= b.score then return a.score > b.score end
+		return a.size < b.size
+	end
+	local function samePlace(e, f)
+		local tol = math.min(e.size, f.size) * 0.6
+		return math.abs(e.y - f.y) <= tol and math.abs(e.cols[1].x - f.cols[1].x) <= tol
+	end
+	local best
+	for _, e in ipairs(Rows) do
+		if now - e.seen <= 1 and (#e.cols == 8 or #e.cols == 4) then
+			if not best or better(e, best) then best = e end
+			if Field and math.abs(e.y - Field.y) <= Field.size * 0.6 then
+				Field.seen = now
+				if e.score > (e.lastScore or 0) then Field.arrivedAt = now end
+			end
 		end
+		e.lastScore = e.score
 	end
 	if Field and now - Field.seen > 3 then
 		Field = nil
 		addLog("FIELD", "Campo perdido (receptores no visibles por 3 s)")
-		FNF.SideMemo = nil
-		resetCalib()
 	end
-	-- Receptores grandes primero; no hace falta esperar una llegada.
-	local function rank(e)
-		return (#e.cols >= 8 and 100000 or 0) + (e.size >= 50 and 10000 or 0) + math.min(e.score, 50) * 100 + e.size
+	if not best or not (best.score >= 1 or best.size >= 50) then return end
+	local take = not Field
+	if Field then
+		if samePlace(best, Field) then
+			-- Misma posicion: solo se mejora (dos lados en vez de uno, o la capa real en vez de la de adorno).
+			take = #best.cols > #Field.cols or (#best.cols == #Field.cols and best.size < Field.size * 0.7 and best.score >= Field.score)
+		else
+			-- Otra posicion: solo si ahi estan llegando notas y en el campo actual ya no.
+			take = best.score >= 6 and now - Field.arrivedAt > 3
+		end
 	end
-	local best
-	for _, e in ipairs(Rows) do
-		if (e.score >= 1 or e.size >= 50) and e.cols and now - e.seen <= 3 and (not best or rank(e) > rank(best)) then best = e end
-	end
-	if best and best ~= Field and (not Field or rank(best) >= rank(Field) + 300) then
-		Field = best
-		FNF.SideMemo = nil
-		resetCalib()
-		addLog("FIELD", string.format("Campo: y=%d tamano=%d columnas=%d llegadas=%d", math.floor(best.y), math.floor(best.size), #best.cols, best.score))
+	if take then
+		local cols = {}
+		for i, c in ipairs(best.cols) do cols[i] = {x = c.x, size = c.size, o = c.o} end
+		-- Copia: las animaciones de los receptores ya no cambian el campo.
+		Field = {y = best.y, size = best.size, cols = cols, score = best.score, seen = now, arrivedAt = now}
+		addLog("FIELD", string.format("V7 campo fijo: y=%d tamano=%d columnas=%d", math.floor(best.y), math.floor(best.size), #cols))
 	end
 end
 
@@ -546,7 +586,7 @@ local function holdForHead(n, hb)
 		if o.lane == n.lane then
 			if o.kind == "chain" then
 				if o.first == n then return o end
-			elseif math.abs(n.dn - o.dLead) <= n.size * 1.4 and n.dn <= o.dTail then
+			elseif math.abs(n.dn - o.dLead) <= n.size * 0.8 and n.dn <= o.dTail then
 				return o
 			end
 		end
@@ -557,7 +597,7 @@ end
 -- Tapa del final de una barra (no se pulsa).
 local function isEndCap(n, hb)
 	for _, o in ipairs(hb) do
-		if o.kind == "bar" and o.lane == n.lane and n.dn >= o.dTail - n.size * 0.3 and n.dn <= o.dTail + n.size * 1.2 then
+		if o.kind == "bar" and o.lane == n.lane and n.dn >= o.dTail - n.size * 0.4 and n.dn <= o.dTail + n.size * 0.5 then
 			return true
 		end
 	end
@@ -586,196 +626,14 @@ local function startHold(bi, o, now, sendLead)
 	return false
 end
 
--- ====================== DETECCION DEL LADO (V5) ======================
--- Mientras el lado no se conoce se juegan LOS DOS lados (play(0) y play(nc - 4)): no se pierde ninguna nota tuya.
--- Pistas en orden: 1) nombres de los contenedores, 2) sondeo de receptores (solo reaccionan los del jugador).
-local CTX = {both = false}
-local PROBE_PROPS = {"Image", "ImageRectOffset", "ImageRectSize", "ImageColor3", "ImageTransparency", "BackgroundColor3",
-	"BackgroundTransparency", "Rotation", "AbsoluteSize", "Visible"}
-local ENEMY_TOK = {"opponent", "enemy", "opp", "cpu", "dad", "rival", "villain"}
-local PLAYER_TOK = {"player", "boyfriend", "localplayer"}
-local BF_PAT = {"^bf$", "^bf[%W%d]", "[%W]bf$", "[%W]bf[%W%d]"}
-
--- Grupo (1 = izquierda, 2 = derecha) y carril (1..4) de una coordenada x, o nil si es ambiguo / fuera de columnas.
-local function groupOf(cols, nc, x)
-	local bi, bd
-	for i = 1, nc do
-		local d = math.abs(x - cols[i].x)
-		if not bd or d < bd then bi, bd = i, d end
-	end
-	if not bi or bd > cols[bi].size * 0.45 then return nil end
-	local inL, inR = bi <= 4, bi >= nc - 3
-	if inL and not inR then return 1, bi end
-	if inR and not inL then return 2, bi - (nc - 4) end
-	return nil
-end
-
-local function chainNames(o)
-	local t, cur, depth = {}, o, 0
-	while cur and cur ~= game and depth < 25 do
-		t[#t + 1] = cur.Name:lower()
-		cur = cur.Parent
-		depth += 1
-	end
-	return t
-end
-
-local function classify(list)
-	local enemy, player = false, false
-	for _, nm in ipairs(list) do
-		for _, tk in ipairs(ENEMY_TOK) do if nm:find(tk, 1, true) then enemy = true end end
-		for _, tk in ipairs(PLAYER_TOK) do if nm:find(tk, 1, true) then player = true end end
-		for _, pt in ipairs(BF_PAT) do if nm:find(pt) then player = true end end
-	end
-	if enemy then return "enemy" end
-	if player then return "player" end
-	return nil
-end
-
--- Lado del jugador segun los nombres de los contenedores que NO comparten los dos grupos de receptores.
-local function nameSideOf(cols, nc)
-	local A, B = chainNames(cols[1].o), chainNames(cols[nc].o)
-	local setA, setB, dA, dB = {}, {}, {}, {}
-	for _, n in ipairs(A) do setA[n] = true end
-	for _, n in ipairs(B) do setB[n] = true end
-	for _, n in ipairs(A) do if not setB[n] then dA[#dA + 1] = n end end
-	for _, n in ipairs(B) do if not setA[n] then dB[#dB + 1] = n end end
-	local ca, cb = classify(dA), classify(dB)
-	local side
-	if ca == "enemy" and cb ~= "enemy" then side = "right"
-	elseif cb == "enemy" and ca ~= "enemy" then side = "left"
-	elseif ca == "player" and cb ~= "player" then side = "left"
-	elseif cb == "player" and ca ~= "player" then side = "right" end
-	return side, dA, dB
-end
-
-local function snapObj(o)
-	local s = {}
-	pcall(function()
-		for i = 1, #PROBE_PROPS do s[i] = o[PROBE_PROPS[i]] end
-		local k = #PROBE_PROPS
-		local kids = o:GetChildren()
-		for ci = 1, math.min(#kids, 6) do
-			local c = kids[ci]
-			if c:IsA("GuiObject") then
-				k += 1 s[k] = c.Visible
-				if c:IsA("ImageLabel") or c:IsA("ImageButton") then
-					k += 1 s[k] = c.ImageTransparency
-					k += 1 s[k] = c.Image
-				end
-			end
-		end
-		s.n = k
-	end)
-	return s
-end
-
-local function diffSnap(a, b)
-	local n = math.max(a.n or 0, b.n or 0)
-	for i = 1, n do
-		if a[i] ~= b[i] then return i <= #PROBE_PROPS and PROBE_PROPS[i] or "hijo" end
-	end
-	return nil
-end
-
-local function decideSide(side, why)
-	FNF.SideMemo = side
-	addLog("SIDE", string.format("Tu lado: %s (%s). Desde ahora solo se pulsan tus notas.", side == "left" and "Izquierda" or "Derecha", why))
-end
-
--- Devuelve la base de las 4 columnas del jugador (0 = izquierda, nc - 4 = derecha) o nil si aun no se sabe
--- (entonces step() juega los dos lados). Tambien hace el sondeo de receptores.
-local function resolveBase(cols, nc, moving, fy, now)
-	if nc <= 4 then return 0 end
-	if FNF.Side == "left" then return 0 end
-	if FNF.Side == "right" then return nc - 4 end
-	local memo = FNF.SideMemo
-	if memo then return memo == "left" and 0 or nc - 4 end
-	local P = Probe
-	if not P.start then P.start = now end
-
-	-- 1) Nombres (instantaneo)
-	if not P.nameDone then
-		P.nameDone = true
-		local side, dA, dB = nameSideOf(cols, nc)
-		addLog("SIDE", "Nombres izq=[" .. table.concat(dA, ",", 1, math.min(#dA, 4)) .. "] der=[" .. table.concat(dB, ",", 1, math.min(#dB, 4)) .. "]")
-		if side then
-			decideSide(side, "por los nombres")
-			return side == "left" and 0 or nc - 4
-		end
-	end
-
-	-- Carriles con notas cerca del receptor (no sirven para sondear)
-	for _, n in ipairs(moving) do
-		local g, ln = groupOf(cols, nc, n.x)
-		if g then
-			local dirv = n.vy > 0 and 1 or -1
-			local dn = (fy - n.y) * dirv
-			if math.abs(dn) < math.max(n.size * 4, math.abs(n.vy) * 0.35) then P.nearAt[g * 10 + ln] = now end
-		end
-	end
-
-	-- 2) Sondeo: pulsar una tecla en un carril tranquilo y ver que receptor reacciona
-	if P.phase == "wait" then
-		if now - P.at >= 0.14 then
-			P.phase = nil
-			P.nextAt = now + 0.3
-			local li = P.lane
-			local clean = (P.nearAt[10 + li] or -9) < P.at and (P.nearAt[20 + li] or -9) < P.at
-			local d1 = diffSnap(P.b1, snapObj(cols[li].o))
-			local d2 = diffSnap(P.b2, snapObj(cols[nc - 4 + li].o))
-			if P.n < 8 then
-				addLog("PROBE", string.format("tecla %s%s: izq %s | der %s", LANES[li].Label, clean and "" or " (descartado, habia notas)",
-					d1 or "sin cambio", d2 or "sin cambio"))
-			end
-			if clean then
-				P.n += 1
-				if d1 and not d2 then P.votes[1] += 1 elseif d2 and not d1 then P.votes[2] += 1 end
-			end
-		end
-	elseif now >= P.nextAt and now - P.start >= 0.15 then
-		for k = 0, 3 do
-			local li = (P.lane + k) % 4 + 1
-			if now - (P.nearAt[10 + li] or -9) >= 0.45 and now - (P.nearAt[20 + li] or -9) >= 0.45
-				and not LANES[li].Held and Hold[li] == nil then
-				P.lane = li
-				P.b1, P.b2 = snapObj(cols[li].o), snapObj(cols[nc - 4 + li].o)
-				Keys.Tap(LANES[li], 0.06)
-				P.phase, P.at = "wait", now
-				break
-			end
-		end
-	end
-
-	local v = P.votes
-	if v[1] >= 2 and v[2] == 0 or (v[1] >= 1 and v[2] == 0 and P.n >= 4) then
-		decideSide("left", "sondeo de receptores")
-		return 0
-	elseif v[2] >= 2 and v[1] == 0 or (v[2] >= 1 and v[1] == 0 and P.n >= 4) then
-		decideSide("right", "sondeo de receptores")
-		return nc - 4
-	end
-	if P.n >= 10 then
-		addLog("WARN", "No pude detectar tu lado (los receptores no reaccionan de forma distinguible). Se pulsan ambos lados; elige 'Tu lado' a mano.")
-		P.n, P.votes, P.nextAt = 0, {0, 0}, now + 5
-	end
-	return nil
-end
-
 local function sideText()
-	local f = Field
-	if not f or not f.cols then return "-" end
-	if #f.cols <= 4 then return "unico" end
-	if FNF.Side == "left" then return "Izq" end
-	if FNF.Side == "right" then return "Der" end
-	if FNF.SideMemo then return (FNF.SideMemo == "left" and "Izq" or "Der") .. "(auto)" end
-	return string.format("ambos %d/%d", Probe.votes[1], Probe.votes[2])
+	return FNF.Side == "left" and "Izq" or "Der"
 end
 
 -- Una nota nueva despues de la cola de una barra larga no es parte de ella.
 local function insideBar(n, hb)
 	for _, o in ipairs(hb) do
-		if o.kind == "bar" and o.lane == n.lane and n.dn <= o.dTail + n.size * 0.3 then return true end
+		if o.kind == "bar" and o.lane == n.lane and n.dn >= o.dLead + n.size * 0.6 and n.dn <= o.dTail + n.size * 0.3 then return true end
 	end
 	return false
 end
@@ -810,35 +668,7 @@ local function play(base)
 			L[#L + 1] = n
 		end
 	end
-	local chains = 0
-	for bi = 1, 4 do
-		local L = byLane[bi]
-		if #L >= 3 then
-			table.sort(L, byDn)
-			local i = 1
-			while i <= #L do
-				local j = i
-				while j < #L and (L[j + 1].dn - L[j].dn) <= L[j].size * 1.05 do j += 1 end
-				if j - i >= 3 then
-					local first, last = L[i], L[j]
-					local o = {kind = "chain", lane = bi, first = first, v = math.abs(first.vy), dirv = first.dirv,
-						dLead = first.dn - first.size * 0.5, dTail = last.dn + last.size * 0.5}
-					hb[#hb + 1] = o
-					chains += 1
-					for k = i, j do L[k].inChain, L[k].chainObj = true, o end
-					if not first.chainLogged then
-						first.chainLogged = true
-						Stats.ChainsSeen += 1
-						if Stats.ChainsSeen <= 4 then
-							addLog("CHAIN", string.format("Cadena de %d segmentos pegados en %s (posible nota larga)", j - i + 1, LANES[bi].Name))
-						end
-					end
-				end
-				i = j + 1
-			end
-		end
-	end
-	Stats.Chains = chains
+	Stats.Chains = 0
 
 	-- 1) Mantener o soltar las notas largas en curso
 	for bi = 1, 4 do
@@ -849,8 +679,9 @@ local function play(base)
 				Hold[bi] = nil
 			else
 				local keep = false
+				local remaining = h.since + h.est - now -- cuanto falta para que llegue SU cola
 				for _, o in ipairs(hb) do
-					if o.lane == bi and o.dLead <= o.v * leadTotal + refSize * 0.6 and o.dTail > o.v * sendLead then
+					if o.lane == bi and o.dTail > o.v * sendLead and math.abs(o.dTail / math.max(o.v, 1) - remaining) <= 0.12 then
 						keep = true
 						break
 					end
@@ -858,6 +689,7 @@ local function play(base)
 				if not keep and now < h.endAt and now - h.since < h.est * 0.85 then
 					keep = true -- la barra desaparecio antes de tiempo: se sigue la estimacion del inicio
 				end
+				if now > h.since + h.est + 0.15 then keep = false end -- nunca se queda pegada
 				if not keep then
 					Keys.Release(lane)
 					Hold[bi] = nil
@@ -1044,21 +876,14 @@ local function step()
 		end
 	end
 
-	-- Lado del jugador: nil = aun sin decidir -> se juegan los dos lados para no perder ninguna nota.
-	local base = resolveBase(cols, nc, moving, fy, now)
-	local leadTotal = FNF.LeadMs / 1000 + Keys.Latency + Perf.dt * 0.5 + (FNF.AutoTrim and FNF.TrimMs or 0) / 1000
+	local base = (FNF.Side == "left" or nc <= 4) and 0 or nc - 4
+	local leadTotal = FNF.LeadMs / 1000 + Keys.Latency + math.min(Perf.dt, 1 / 30) * 0.5 + (FNF.AutoTrim and FNF.TrimMs or 0) / 1000
 	FNF.ReleaseMs = math.clamp(Perf.dt * 2000 + 10, 35, 70)
 	local sendLead = leadTotal - FNF.ReleaseMs / 1000
 	CTX.cols, CTX.fy, CTX.moving, CTX.bars, CTX.now = cols, fy, moving, bars, now
 	CTX.leadTotal, CTX.sendLead = leadTotal, sendLead
-	if base then
-		CTX.both = false
-		play(base)
-	else
-		CTX.both = true
-		play(0)
-		play(nc - 4)
-	end
+	CTX.both = false
+	play(base)
 end
 track(RunService.RenderStepped:Connect(step))
 
@@ -1066,7 +891,7 @@ function FNF.SetEnabled(v)
 	FNF.Enabled = v
 	if v then
 		FNF.EnabledAt = os.clock()
-		addLog("BOT", string.format("Bot ACTIVADO (adelanto %s ms, soltar +%s ms)", fmtNum(FNF.LeadMs), fmtNum(FNF.ReleaseMs)))
+		addLog("BOT", string.format("Bot V7 ACTIVADO (adelanto %s ms, soltar +%s ms)", fmtNum(FNF.LeadMs), fmtNum(FNF.ReleaseMs)))
 	else
 		releaseAll()
 		Pend = {}
@@ -1160,21 +985,20 @@ end)
 local autoLabel = text(botPage, "", 12, C.MoonBlue, Enum.Font.GothamBold)
 autoLabel.Position, autoLabel.Size, autoLabel.TextWrapped = UDim2.fromOffset(14, 108), UDim2.new(1, -28, 0, 52), true
 
--- Selector de lado: Auto / Izquierda / Derecha
-local SIDE_LABEL = {auto = "Auto", left = "Izquierda", right = "Derecha"}
+-- Selector de lado: Derecha / Izquierda
 do
 	local row = mk("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 168), Size = UDim2.new(1, -24, 0, 30)}, botPage)
 	local lbl = text(row, "Tu lado", 13, C.White)
 	lbl.Size = UDim2.new(0, 104, 1, 0)
+	local function label() return FNF.Side == "left" and "Izquierda" or "Derecha" end
 	local sideBtn
-	sideBtn = button(row, SIDE_LABEL[FNF.Side], UDim2.fromOffset(130, 28), UDim2.new(1, -130, 0, 1), function()
-		local nxt = FNF.Side == "auto" and "left" or (FNF.Side == "left" and "right" or "auto")
-		FNF.Side = nxt
-		FNF.SideMemo = nil
-		resetCalib()
-		sideBtn.Text = SIDE_LABEL[nxt]
+	sideBtn = button(row, label(), UDim2.fromOffset(130, 28), UDim2.new(1, -130, 0, 1), function()
+		FNF.Side = FNF.Side == "left" and "right" or "left"
+		releaseAll()
+		Hold, Pend = {}, {}
+		sideBtn.Text = label()
 		saveAuto()
-		addLog("SIDE", "Lado: " .. SIDE_LABEL[nxt])
+		addLog("SIDE", "Lado: " .. label())
 	end, 13)
 end
 
@@ -1316,4 +1140,4 @@ function FNF.Destroy()
 	if _G.CelestialFNF == FNF then _G.CelestialFNF = nil end
 end
 
-addLog("INFO", "FNF Bot V6 cargado. Toca la burbuja para abrir la ventana.")
+addLog("INFO", "FNF Bot V7 cargado. Toca la burbuja para abrir la ventana.")
