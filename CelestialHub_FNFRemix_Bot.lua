@@ -1,8 +1,8 @@
 --[[
-	Celestial Hub | FNF Remix Bot V7
+	Celestial Hub | FNF Remix Bot V7.1
 	V7, SIN PROBAR en el juego:
 	- El campo de receptores queda FIJO (en V6 saltaba entre dos filas y reiniciaba la deteccion del lado).
-	- Sin sondeo automatico (pulsaba teclas de mas): "Tu lado" es Derecha o Izquierda.
+	- V7.1: arreglado que no pulsaba nada. "Tu lado": Auto (sin teclas de prueba) / Derecha / Izquierda.
 	- Notas largas solo por barra; las rafagas de notas seguidas ya no cuentan como larga.
 	- Adelanto estable: latencia = mediana de las ultimas pulsaciones, con tope de 25 ms.
 	V6 (cambios sobre V5), SIN PROBAR en el juego:
@@ -43,7 +43,7 @@ if _G.CelestialFNF and type(_G.CelestialFNF.Destroy) == "function" then
 	pcall(_G.CelestialFNF.Destroy)
 end
 
-local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 40, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "right", AutoTrim = true, TrimMs = 0}
+local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 40, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "right", AutoSide = true, AutoTrim = true, TrimMs = 0}
 _G.CelestialFNF = FNF
 
 local Players = game:GetService("Players")
@@ -95,7 +95,7 @@ local function logEvery(key, secs, kind, msg)
 	end
 end
 
-addLog("INFO", string.format("V7 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
+addLog("INFO", string.format("V7.1 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
 	tostring(typeof(keypress) == "function"), tostring(UIS.KeyboardEnabled), tostring(UIS.TouchEnabled)))
 
 -- ============================ TECLAS ============================
@@ -360,7 +360,7 @@ local function resetTrack(t, cx, cy, now, top, bot)
 	t.prevY = t.y
 	t.n, t.vx, t.vy = 1, 0, 0
 	t.hist = {{now, cx, cy, top, bot}}
-	t.pressed, t.scored, t.static = false, false, false
+	t.pressed, t.scored, t.static, t.passed = false, false, false, false
 	t.x0, t.y0 = cx, cy
 	t.x, t.y, t.t = cx, cy, now
 	t.resets += 1
@@ -627,7 +627,38 @@ local function startHold(bi, o, now, sendLead)
 end
 
 local function sideText()
-	return FNF.Side == "left" and "Izq" or "Der"
+	return (FNF.Side == "left" and "Izq" or "Der") .. (FNF.AutoSide and "(auto)" or "")
+end
+
+-- Lado automatico SIN pulsar teclas de prueba: las notas del enemigo desaparecen solas en el receptor.
+-- Si 3 notas del OTRO lado pasan de largo (nadie las toca), ese es tu lado.
+local passTimes = {}
+local function watchOtherSide(cols, nc, fy, moving, bars, now)
+	if not FNF.AutoSide or nc < 8 then return end
+	local other = FNF.Side == "left" and nc - 4 or 0
+	for _, n in ipairs(moving) do
+		if not n.passed and n.measured and laneFor(cols, other, n.x, 0.45) then
+			local dn = (fy - n.y) * (n.vy > 0 and 1 or -1)
+			if dn < -n.size * 1.5 and dn > -n.size * 4 then
+				local isCap = false -- las colas de notas largas no cuentan
+				for _, b in ipairs(bars) do
+					if math.abs(b.x - n.x) <= n.size * 0.6 then isCap = true break end
+				end
+				if not isCap then
+					n.passed = true
+					passTimes[#passTimes + 1] = now
+				end
+			end
+		end
+	end
+	while passTimes[1] and now - passTimes[1] > 6 do table.remove(passTimes, 1) end
+	if #passTimes >= 3 then
+		passTimes = {}
+		FNF.Side = FNF.Side == "left" and "right" or "left"
+		releaseAll()
+		Hold, Pend = {}, {}
+		addLog("SIDE", "Auto: tu lado es " .. (FNF.Side == "left" and "Izquierda" or "Derecha"))
+	end
 end
 
 -- Una nota nueva despues de la cola de una barra larga no es parte de ella.
@@ -637,6 +668,8 @@ local function insideBar(n, hb)
 	end
 	return false
 end
+
+local CTX = {both = false}
 
 -- Juega un lado (base = 0 izquierda, nc - 4 derecha) con los datos del frame en CTX.
 local function play(base)
@@ -884,6 +917,7 @@ local function step()
 	CTX.leadTotal, CTX.sendLead = leadTotal, sendLead
 	CTX.both = false
 	play(base)
+	watchOtherSide(cols, nc, fy, moving, bars, now)
 end
 track(RunService.RenderStepped:Connect(step))
 
@@ -891,7 +925,7 @@ function FNF.SetEnabled(v)
 	FNF.Enabled = v
 	if v then
 		FNF.EnabledAt = os.clock()
-		addLog("BOT", string.format("Bot V7 ACTIVADO (adelanto %s ms, soltar +%s ms)", fmtNum(FNF.LeadMs), fmtNum(FNF.ReleaseMs)))
+		addLog("BOT", string.format("Bot V7.1 ACTIVADO (adelanto %s ms, soltar +%s ms)", fmtNum(FNF.LeadMs), fmtNum(FNF.ReleaseMs)))
 	else
 		releaseAll()
 		Pend = {}
@@ -990,10 +1024,19 @@ do
 	local row = mk("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 168), Size = UDim2.new(1, -24, 0, 30)}, botPage)
 	local lbl = text(row, "Tu lado", 13, C.White)
 	lbl.Size = UDim2.new(0, 104, 1, 0)
-	local function label() return FNF.Side == "left" and "Izquierda" or "Derecha" end
+	local function label()
+		if FNF.AutoSide then return "Auto" end
+		return FNF.Side == "left" and "Izquierda" or "Derecha"
+	end
 	local sideBtn
 	sideBtn = button(row, label(), UDim2.fromOffset(130, 28), UDim2.new(1, -130, 0, 1), function()
-		FNF.Side = FNF.Side == "left" and "right" or "left"
+		if FNF.AutoSide then
+			FNF.AutoSide, FNF.Side = false, "right"
+		elseif FNF.Side == "right" then
+			FNF.Side = "left"
+		else
+			FNF.AutoSide = true
+		end
 		releaseAll()
 		Hold, Pend = {}, {}
 		sideBtn.Text = label()
@@ -1140,4 +1183,4 @@ function FNF.Destroy()
 	if _G.CelestialFNF == FNF then _G.CelestialFNF = nil end
 end
 
-addLog("INFO", "FNF Bot V7 cargado. Toca la burbuja para abrir la ventana.")
+addLog("INFO", "FNF Bot V7.1 cargado. Toca la burbuja para abrir la ventana.")
