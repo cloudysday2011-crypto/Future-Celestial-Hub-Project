@@ -1,5 +1,11 @@
 --[[
-	Celestial Hub | FNF Remix Bot V5
+	Celestial Hub | FNF Remix Bot V6
+	V6 (cambios sobre V5), SIN PROBAR en el juego:
+	- El auto-ajuste ya no usa donde desaparece la nota (en el log se quedaba pegado en -15 ms).
+	  Ahora solo cambia el adelanto si lee la calificacion del juego (Sick/Good/Bad/Miss); si no, queda en 46.5.
+	- "Soltar" se calcula solo segun los FPS.
+	- Se prefieren los receptores grandes (en el log primero tomo una fila pequena de 34 px).
+	- Lado y ajuste se guardan en FNFRemix_Auto.txt (si el executor tiene writefile).
 	V5 (cambios sobre V4):
 	- SIN NOTAS PERDIDAS AL DETECTAR EL LADO: mientras no se sabe tu lado se juegan los dos lados (no se pierde ninguna
 	  nota tuya; puede haber algun toque de mas en notas del enemigo durante ~1 s). El lado se decide al instante por
@@ -32,7 +38,7 @@ if _G.CelestialFNF and type(_G.CelestialFNF.Destroy) == "function" then
 	pcall(_G.CelestialFNF.Destroy)
 end
 
-local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 25, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "auto", AutoTrim = true, TrimMs = 0}
+local FNF = {Enabled = false, SpoofPC = false, LeadMs = 46.5, ReleaseMs = 40, EnabledAt = 0, Page = "menu", Open = false, Running = true, LogDirty = true, Side = "auto", AutoTrim = true, TrimMs = 0}
 _G.CelestialFNF = FNF
 
 local Players = game:GetService("Players")
@@ -84,12 +90,12 @@ local function logEvery(key, secs, kind, msg)
 	end
 end
 
-addLog("INFO", string.format("V5 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
+addLog("INFO", string.format("V6 | VIM=%s keypress=%s Teclado=%s Touch=%s", tostring(VIM ~= nil),
 	tostring(typeof(keypress) == "function"), tostring(UIS.KeyboardEnabled), tostring(UIS.TouchEnabled)))
 
 -- ============================ TECLAS ============================
 local pendingDown = {}
-local Keys = {Sent = 0, Confirmed = 0, Failures = 0, Streak = 0, Backend = "-", Latency = 0.03, LatencyN = 0}
+local Keys = {Sent = 0, Confirmed = 0, Failures = 0, Streak = 0, Backend = "-", Latency = 0.026, LatencyN = 0}
 
 local function rawKey(down, kc, vk)
 	if VIM then
@@ -234,6 +240,78 @@ local gui = mk("ScreenGui", {Name = "CelestialFNF", ResetOnSpawn = false, Ignore
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
 if not (parentGui and pcall(function() gui.Parent = parentGui end)) then gui.Parent = pg end
 
+-- ============================ AUTOAJUSTE ============================
+local BASE_LEAD, MAX_TRIM, STEP_MS, WINDOW = 46.5, 18, 3, 12
+local SAVE_FILE = "FNFRemix_Auto.txt"
+local Auto = {sum = 0, count = 0, dir = 1, prev = nil, read = 0, lastPress = -1e9, lastJudge = -1e9, seen = {}, seenN = 0}
+
+local function saveAuto()
+	if typeof(writefile) == "function" then pcall(writefile, SAVE_FILE, FNF.Side .. ";" .. tostring(FNF.TrimMs)) end
+end
+pcall(function()
+	if typeof(readfile) ~= "function" then return end
+	local side, trim = string.match(readfile(SAVE_FILE), "^(%a+);(-?[%d%.]+)")
+	if side == "left" or side == "right" or side == "auto" then FNF.Side = side end
+	FNF.TrimMs = math.clamp(tonumber(trim) or 0, -MAX_TRIM, MAX_TRIM)
+end)
+
+local WORDS = {marvelous = 1, sick = 1, perfect = 1, great = 0.8, good = 0.6, ok = 0.4, bad = 0.2, shit = 0, miss = 0}
+
+local function judge(score, word)
+	local now = os.clock()
+	-- Solo cuenta si el bot acaba de pulsar (o es un Miss) y no es un duplicado.
+	if not FNF.Enabled or not FNF.AutoTrim or now - Auto.lastPress > 0.6 or now - Auto.lastJudge < 0.05 then return end
+	Auto.lastJudge = now
+	Auto.read += 1
+	if Auto.read <= 8 then addLog("JUDGE", "Calificacion leida: " .. word) end
+	Auto.sum += score
+	Auto.count += 1
+	if Auto.count < WINDOW then return end
+	local avg = Auto.sum / Auto.count
+	Auto.sum, Auto.count = 0, 0
+	-- Casi perfecto: no tocar nada. Si empeoro respecto al bloque anterior: probar en sentido contrario.
+	if avg >= 0.95 then Auto.prev = avg return end
+	if Auto.prev and avg < Auto.prev - 0.03 then Auto.dir = -Auto.dir end
+	Auto.prev = avg
+	if math.abs(FNF.TrimMs + Auto.dir * STEP_MS) > MAX_TRIM then Auto.dir = -Auto.dir end
+	FNF.TrimMs += Auto.dir * STEP_MS
+	addLog("TRIM", string.format("Puntaje %d%% -> adelanto base %s ms", math.floor(avg * 100), fmtNum(BASE_LEAD + FNF.TrimMs)))
+	saveAuto()
+end
+
+local function readText(o)
+	local str = string.lower((o.Text:gsub("<[^>]->", "")))
+	if #str > 24 or not o.Visible then return end
+	local word = string.match(str, "^%s*(%a+)[%s!%.]*$")
+	if word and WORDS[word] then judge(WORDS[word], word) end
+end
+
+local watched = setmetatable({}, {__mode = "k"})
+local function watch(o, isNew)
+	if watched[o] or o:IsDescendantOf(gui) then return end
+	if o:IsA("TextLabel") then
+		watched[o] = true
+		track(o:GetPropertyChangedSignal("Text"):Connect(function() readText(o) end))
+		track(o:GetPropertyChangedSignal("Visible"):Connect(function() readText(o) end))
+		if isNew then task.defer(readText, o) end
+	elseif isNew and o:IsA("ImageLabel") then
+		task.defer(function()
+			local parent = o.Parent
+			if not parent or not FNF.Enabled then return end
+			local name = string.lower(o.Name)
+			if WORDS[name] then judge(WORDS[name], name) return end
+			-- Diagnostico: imagenes que aparecen justo tras pulsar (posible calificacion por imagen).
+			local key = o.Name .. "|" .. parent.Name .. "|" .. o.Image
+			if os.clock() - Auto.lastPress < 0.3 and Auto.seenN < 20 and not Auto.seen[key]
+				and parent.Name ~= "Notes" and not string.find(name, "hold") then
+				Auto.seen[key] = true
+				Auto.seenN += 1
+				addLog("JUDGE?", string.format("nombre=%s padre=%s imagen=%s", o.Name, parent.Name, o.Image))
+			end
+		end)
+	end
+end
+
 -- ============================ DETECTOR ============================
 local MIN_SZ, MAX_SZ = 24, 260
 local cands, frameCand, tracks, rejectUntil = {}, {}, {}, {}
@@ -264,6 +342,8 @@ local function addCand(o)
 end
 pcall(function() for _, d in ipairs(pg:GetDescendants()) do addCand(d) end end)
 track(pg.DescendantAdded:Connect(addCand))
+pcall(function() for _, d in ipairs(pg:GetDescendants()) do watch(d, false) end end)
+track(pg.DescendantAdded:Connect(function(o) watch(o, true) end))
 track(pg.DescendantRemoving:Connect(function(o) cands[o] = nil frameCand[o] = nil tracks[o] = nil rejectUntil[o] = nil end))
 
 local function resetTrack(t, cx, cy, now, top, bot)
@@ -430,23 +510,19 @@ local function rebuildRows(now)
 		FNF.SideMemo = nil
 		resetCalib()
 	end
+	-- Receptores grandes primero; no hace falta esperar una llegada.
+	local function rank(e)
+		return (#e.cols >= 8 and 100000 or 0) + (e.size >= 50 and 10000 or 0) + math.min(e.score, 50) * 100 + e.size
+	end
 	local best
 	for _, e in ipairs(Rows) do
-		if e.score >= 1 and now - e.seen <= 3 and (not best or e.score > best.score) then best = e end
+		if (e.score >= 1 or e.size >= 50) and e.cols and now - e.seen <= 3 and (not best or rank(e) > rank(best)) then best = e end
 	end
-	if not best and not Field then
-		-- Campo provisional: si solo hay UNA fila de receptores visible se empieza ya, sin esperar la primera llegada.
-		local only, cnt = nil, 0
-		for _, e in ipairs(Rows) do
-			if now - e.seen <= 3 and e.cols and #e.cols >= 4 then only, cnt = e, cnt + 1 end
-		end
-		if cnt == 1 then best = only end
-	end
-	if best and best ~= Field and (not Field or best.score >= Field.score + 3) then
+	if best and best ~= Field and (not Field or rank(best) >= rank(Field) + 300) then
 		Field = best
-		local nc = #best.cols
-		addLog("FIELD", string.format("Campo: y=%d tamano=%d columnas=%d llegadas=%d%s", math.floor(best.y), math.floor(best.size), nc,
-			best.score, nc > 4 and " (hay dos lados: se detecta el tuyo)" or ""))
+		FNF.SideMemo = nil
+		resetCalib()
+		addLog("FIELD", string.format("Campo: y=%d tamano=%d columnas=%d llegadas=%d", math.floor(best.y), math.floor(best.size), #best.cols, best.score))
 	end
 end
 
@@ -829,6 +905,7 @@ local function play(base)
 					-- (si el carril se pulso hace <30 ms NO se marca: se reintenta en el siguiente frame)
 					n.pressed = true
 					lastLanePress[bi] = now
+					Auto.lastPress = now
 					local ok
 					if ho then ok = startHold(bi, ho, now, sendLead) else ok = Keys.Tap(LANES[bi], math.max(0.05, Perf.dt * 2.5)) end
 					if ok then
@@ -929,12 +1006,6 @@ local function step()
 			local ly = (t.resets ~= p.resets) and t.prevY or t.y
 			if elapsed <= 0.6 and math.abs(p.ry - ly) <= p.size * 1.3 then
 				Stats.Hits += 1
-				if FNF.AutoTrim and p.v > 1 then
-					-- Error de llegada: cuanto antes del receptor desaparecio la nota (se resta ~medio frame de observacion).
-					local et = math.clamp((p.ry - ly) * p.dirv / p.v - Perf.dt * 0.5, -0.05, 0.05)
-					FNF.TrimMs = math.clamp(FNF.TrimMs - et * 100, -15, 15)
-					if Stats.Hits % 25 == 0 then addLog("TRIM", string.format("Auto-ajuste adelanto: %+.1f ms", FNF.TrimMs)) end
-				end
 				if Stats.Hits <= 10 or Stats.Hits % 20 == 0 then
 					addLog("HIT", string.format("%s dist al pulsar=%d | al recibir el juego la tecla=%d px", LANES[p.lane].Name, math.floor(p.dist), math.floor(p.dist - p.v * Keys.Latency)))
 				end
@@ -976,6 +1047,7 @@ local function step()
 	-- Lado del jugador: nil = aun sin decidir -> se juegan los dos lados para no perder ninguna nota.
 	local base = resolveBase(cols, nc, moving, fy, now)
 	local leadTotal = FNF.LeadMs / 1000 + Keys.Latency + Perf.dt * 0.5 + (FNF.AutoTrim and FNF.TrimMs or 0) / 1000
+	FNF.ReleaseMs = math.clamp(Perf.dt * 2000 + 10, 35, 70)
 	local sendLead = leadTotal - FNF.ReleaseMs / 1000
 	CTX.cols, CTX.fy, CTX.moving, CTX.bars, CTX.now = cols, fy, moving, bars, now
 	CTX.leadTotal, CTX.sendLead = leadTotal, sendLead
@@ -1072,30 +1144,6 @@ local function toggle(parent, y, str, init, cb)
 	render(false)
 end
 
--- Fila numerica: [etiqueta] ... [-] [caja editable] [+]. Acepta cualquier decimal (46.5, 47.25, ...).
-local function numberRow(parent, y, label, getv, setv, minv, maxv, step)
-	local row = mk("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(12, y), Size = UDim2.new(1, -24, 0, 30)}, parent)
-	local lbl = text(row, label, 13, C.White)
-	lbl.Size = UDim2.new(0, 104, 1, 0)
-	local box = mk("TextBox", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -36, 0, 1), Size = UDim2.fromOffset(62, 28),
-		BackgroundColor3 = C.Button, TextColor3 = C.MoonBlue, Font = Enum.Font.GothamBold, TextSize = 14, ClearTextOnFocus = false,
-		Text = "", PlaceholderText = "ms", TextXAlignment = Enum.TextXAlignment.Center}, row)
-	corner(box, 8)
-	stroke(box, C.Lilac, 1, 0.5)
-	local function apply(v)
-		v = math.clamp(math.floor(v * 100 + 0.5) / 100, minv, maxv)
-		setv(v)
-		box.Text = fmtNum(v)
-	end
-	button(row, "-", UDim2.fromOffset(32, 28), UDim2.new(1, -136, 0, 1), function() apply(getv() - step) end, 18)
-	button(row, "+", UDim2.fromOffset(32, 28), UDim2.new(1, -32, 0, 1), function() apply(getv() + step) end, 18)
-	box.FocusLost:Connect(function()
-		local n = tonumber((box.Text:gsub(",", ".")))
-		if n then apply(n) else box.Text = fmtNum(getv()) end
-	end)
-	apply(getv())
-end
-
 -- Pagina Bot
 toggle(botPage, 6, "FNF Bot", false, function(v) FNF.SetEnabled(v) end)
 toggle(botPage, 38, "Modo PC (avanzado)", false, function(v)
@@ -1106,10 +1154,11 @@ end)
 toggle(botPage, 70, "Auto-ajuste adelanto", FNF.AutoTrim, function(v)
 	FNF.AutoTrim = v
 	if not v then FNF.TrimMs = 0 end
-	addLog("TRIM", v and "Auto-ajuste ACTIVADO (+-15 ms)" or "Auto-ajuste desactivado")
+	saveAuto()
+	addLog("TRIM", v and "Auto-ajuste ACTIVADO (+-18 ms, segun calificacion)" or "Auto-ajuste desactivado")
 end)
-numberRow(botPage, 104, "Adelanto (ms)", function() return FNF.LeadMs end, function(v) FNF.LeadMs = v end, 0, 120, 0.5)
-numberRow(botPage, 136, "Soltar + (ms)", function() return FNF.ReleaseMs end, function(v) FNF.ReleaseMs = v end, 0, 100, 5)
+local autoLabel = text(botPage, "", 12, C.MoonBlue, Enum.Font.GothamBold)
+autoLabel.Position, autoLabel.Size, autoLabel.TextWrapped = UDim2.fromOffset(14, 108), UDim2.new(1, -28, 0, 52), true
 
 -- Selector de lado: Auto / Izquierda / Derecha
 local SIDE_LABEL = {auto = "Auto", left = "Izquierda", right = "Derecha"}
@@ -1124,6 +1173,7 @@ do
 		FNF.SideMemo = nil
 		resetCalib()
 		sideBtn.Text = SIDE_LABEL[nxt]
+		saveAuto()
 		addLog("SIDE", "Lado: " .. SIDE_LABEL[nxt])
 	end, 13)
 end
@@ -1235,6 +1285,8 @@ task.spawn(function()
 				local total = FNF.LeadMs + (FNF.AutoTrim and FNF.TrimMs or 0) + Keys.Latency * 1000 + Perf.dt * 500
 				local active = 0
 				for _ in pairs(Hold) do active += 1 end
+				autoLabel.Text = string.format("AUTO base %s ms | soltar %d ms\nCalificaciones leidas: %d%s", fmtNum(FNF.LeadMs + FNF.TrimMs),
+					math.floor(FNF.ReleaseMs), Auto.read, Auto.read == 0 and " (sin ajuste)" or "")
 				statsLabel.Text = string.format("%s | Campo %s | Lado %s\nPulsadas %d | Acierto* %d Fallo* %d\nLargas %d (act %d) bar %d cad %d\nMov %d Estat %d | Trim %+.1f ms\nTeclas %d env %d conf %d fallas\nAdelanto total %d ms (tecla %d + frame %d)",
 		FNF.Enabled and "ON" or "OFF", Field and "OK" or "calibrando", sideText(), Stats.Pressed, Stats.Hits, Stats.Misses,
 		Stats.Holds, active, Stats.Bars, Stats.Chains, Stats.Moving, Stats.Statics, FNF.AutoTrim and FNF.TrimMs or 0,
@@ -1264,4 +1316,4 @@ function FNF.Destroy()
 	if _G.CelestialFNF == FNF then _G.CelestialFNF = nil end
 end
 
-addLog("INFO", "FNF Bot V5 cargado. Toca la burbuja para abrir la ventana.")
+addLog("INFO", "FNF Bot V6 cargado. Toca la burbuja para abrir la ventana.")
